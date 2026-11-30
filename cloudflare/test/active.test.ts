@@ -6,20 +6,21 @@ import {mkdtempSync,rmSync} from 'node:fs';import {join} from 'node:path';import
 import {createModels} from '@earendil-works/pi-ai/models';
 import {fauxProvider,fauxAssistantMessage,fauxToolCall} from '@earendil-works/pi-ai/providers/faux';
 import {openNodeSqliteStorage} from '@earendil-works/pi-durable/storage/sqlite/node';
+import {AssistantEntry,ToolTask,defineDocFamily} from '@earendil-works/pi-durable';
 import {BACKGROUND_CONTEXT as ctx} from '@earendil-works/chord/context';
 import {ActiveSession,RestrictedPeerDenial} from '../src/active.ts';import {dryRun,importSnapshot,snapshotHash,type Snapshot} from '../src/migration.ts';
 import {ModelFailure,responseMetadata} from '../src/provider-response.ts';
-import {ShadowJournal} from '../src/journal.ts';import {DesktopLedger} from '../src/desktop-coordinator.ts';import {database,route,event} from './helpers.ts';
+import {ShadowJournal} from '../src/journal.ts';import {database,route,event} from './helpers.ts';
 export function snapshot(provider='faux'):Snapshot{return {version:1,sourceSessionId:'old-session',route:{...route,agent:route.channel},model:{provider,modelId:'chosen'},thinkingLevel:'off',instructions:'Keep exact prior instructions.',tools:[],desktopBinding:{kind:'none'},policy:{modelRequests:3,toolCalls:2,timeoutMs:3000,peerTurns:2,peerNicks:['peer'],mentionRequired:false},archive:[{id:'old',text:'retained history'}],context:[{role:'user',content:'remembered question',timestamp:1}],retainedState:{budget:'retained'},blockers:[]};}
 async function fixture(s?:Snapshot,api?:string,restrictedIrc=false,peers?:import('../src/legacy/peers.ts').PeerMailbox){
  const dir=mkdtempSync(join(tmpdir(),'cuse-active-'));const faux=fauxProvider({api,models:[{id:'chosen'},{id:'other'}]});
  const models=createModels();models.setProvider(faux.provider);const snap=s??snapshot(faux.provider.id);snap.model.provider=faux.provider.id;
  const fence={snapshotHash:await snapshotHash(snap),generation:route.generation,after:route.after,legacyOwnerReleased:true as const,identityVerified:true as const};
- let calls=0;const lockDb=database();const ledger=new DesktopLedger(lockDb.sql);
- const automation=new Automations(new InboxStore(lockDb.sql,snap.route));
- const options={restrictedIrc,peers,automations:automation,snapshot:snap,fence,models,gateway:{call:async(_target?:string,_name?:string)=>{calls++;return {content:[{type:'text',text:'tool result'}]};}},desktop:{tryAcquire:async(id:string)=>ledger.tryAcquire(id),acquire:async(id:string)=>ledger.acquire(id),verify:async(t:any)=>ledger.verify(t),settle:async(t:any,ok:boolean)=>ledger.settle(t,ok)},wake:async()=>{},report:()=>{}};
+ let calls=0;const automationDb=database();
+ const automation=new Automations(new InboxStore(automationDb.sql,snap.route));
+ const options={restrictedIrc,peers,automations:automation,snapshot:snap,fence,models,gateway:{call:async(_target?:string,_name?:string)=>{calls++;return {content:[{type:'text',text:'tool result'}]};}},wake:async()=>{},report:()=>{}};
  let active=await ActiveSession.open(await openNodeSqliteStorage(join(dir,'pi.db')),options);
- return {faux,options,automation,get active(){return active;},get calls(){return calls;},ledger,lockDb,async reopen(){await active.close();active=await ActiveSession.open(await openNodeSqliteStorage(join(dir,'pi.db')),options);},async close(){await active.close();lockDb.db.close();rmSync(dir,{recursive:true,force:true});}};
+ return {faux,options,automation,get active(){return active;},get calls(){return calls;},automationDb,async reopen(){await active.close();active=await ActiveSession.open(await openNodeSqliteStorage(join(dir,'pi.db')),options);},async close(){await active.close();automationDb.db.close();rmSync(dir,{recursive:true,force:true});}};
 }
 test('active Pi retains imported context, executes a real synthetic model and deduplicates after reopen',async()=>{
  const f=await fixture();try{
@@ -38,36 +39,38 @@ test('model validation failure does not mutate settings; valid selection survive
  assert.equal((await (await f.active.harness.conversation(f.active.conversationId,ctx))!.agent(ctx)).model?.modelId,'other');
  }finally{await f.close();}
 });
-test('remote tools run once through persisted intent and shared desktop ownership',async()=>{
- const s=snapshot();s.desktopBinding={kind:'existing',desktopId:'desk-one'};s.desktopId='desk-one';s.tools=[{name:'run_js',description:'existing tool',inputSchema:{type:'object',properties:{}},target:'desktop'}];
+test('old desktop bindings reopen with IRC tools and the same conversation',async()=>{
+ const s=snapshot();
+ s.desktopBinding={kind:'existing',desktopId:'retired-desktop'};
+ s.desktopId='retired-desktop';
+ s.tools=[
+  ...['run_js','get_artifact','list_artifacts','get_artifact_upload_url','skills_list','skills_read'].map(name=>({name,target:'desktop' as const,description:name,inputSchema:{type:'object'}})),
+  {name:'desktop_control',target:'host',description:'Retired control',inputSchema:{type:'object'}},
+  {name:'weechat_msg',target:'irc',description:'Send a message',inputSchema:{type:'object'}},
+ ];
+ const original=await snapshotHash(s);
  const f=await fixture(s);try{
- f.faux.setResponses([fauxAssistantMessage([fauxToolCall('run_js',{})],{stopReason:'toolUse'}),fauxAssistantMessage('done')]);
- assert.deepEqual(await f.active.handle(event()),['done']);assert.equal(f.calls,1);
- await f.reopen();await f.active.handle(event());assert.equal(f.calls,1);
- assert.equal(f.lockDb.sql.all('SELECT state FROM cuse_desktop')[0].state,'idle');
- }finally{await f.close();}
-});
-test('uncertain desktop error fences actions while model replies and later prompts remain available',async()=>{
- const s=snapshot();s.desktopBinding={kind:'existing',desktopId:'desk-one'};s.desktopId='desk-one';s.tools=[{name:'run_js',description:'existing tool',inputSchema:{type:'object',properties:{}},target:'desktop'}];
- const f=await fixture(s);try{
- let calls=0;f.options.gateway.call=async()=>{calls++;throw Error('private failure');};
- f.faux.setResponses([fauxAssistantMessage([fauxToolCall('run_js',{})],{stopReason:'toolUse'}),c=>{assert.match(JSON.stringify(c),/desktop_control runs on the host/);assert.match(JSON.stringify(c),/Before desktop work, use skills_list/);return fauxAssistantMessage('The action outcome is unknown; I will not repeat it.');}]);
- assert.match((await f.active.handle(event())).join(' '),/unknown/);assert.equal(calls,1);assert.equal(f.faux.state.callCount,2);
- assert.throws(()=>f.ledger.acquire('other-conversation'),/reconciliation/);
- await f.reopen();f.faux.setResponses([fauxAssistantMessage([fauxToolCall('run_js',{})],{stopReason:'toolUse'}),c=>{assert.match(JSON.stringify(c),/Do not repeat the action/);return fauxAssistantMessage('The unresolved action is still fenced.');}]);assert.match((await f.active.handle(event(2))).join(' '),/still fenced/);assert.equal(calls,1);
- f.faux.setResponses([fauxAssistantMessage('I can still answer a new question.')]);assert.deepEqual(await f.active.handle(event(3)),['I can still answer a new question.']);assert.equal(calls,1);
- assert.throws(()=>f.ledger.acquire('still-uncertain'),/reconciliation/);
- }finally{await f.close();}
-});
-test('failed read-only skill discovery releases ownership and allows later turns after restart',async()=>{
- const s=snapshot();s.desktopBinding={kind:'existing',desktopId:'desk-one'};s.desktopId='desk-one';s.tools=[{name:'skills_list',description:'Read skill catalog',inputSchema:{type:'object',properties:{}},target:'desktop'}];
- const f=await fixture(s);try{
- f.options.gateway.call=async()=>{throw Error('unavailable');};
- f.faux.setResponses([fauxAssistantMessage([fauxToolCall('skills_list',{})],{stopReason:'toolUse'}),fauxAssistantMessage('Skill catalog unavailable; ready to help.')]);
- assert.deepEqual(await f.active.handle(event()),['Skill catalog unavailable; ready to help.']);
- assert.equal(f.lockDb.sql.all('SELECT state FROM cuse_desktop')[0].state,'idle');
- await f.reopen();f.faux.setResponses([fauxAssistantMessage('Next turn works.')]);
- assert.deepEqual(await f.active.handle(event(2)),['Next turn works.']);
+  const id=f.active.conversationId;
+  f.faux.setResponses([context=>{
+   const prompt=JSON.stringify(context);
+   assert.match(prompt,/remembered question/);
+   for(const tool of s.tools.filter(t=>t.target!=='irc'))assert.ok(!prompt.includes(tool.name));
+   return fauxAssistantMessage([fauxToolCall('run_js',{}),fauxToolCall('weechat_msg',{})],{stopReason:'toolUse'});
+  },fauxAssistantMessage('done')]);
+  assert.deepEqual(await f.active.handle(event()),['done']);
+  assert.equal(f.calls,1,'only IRC dispatches');
+  await f.reopen();
+  assert.equal(f.active.conversationId,id);
+  assert.equal(await snapshotHash(s),original);
+  assert.deepEqual(await f.active.handle(event()),['done']);
+  for(const [i,name] of ['desktop','fork','sleep','wake'].entries()){
+   const e=event(i+2);
+   assert.match((await f.active.handle({...e,data:{...e.data,text:','+name}}))[0],/Unknown command/);
+  }
+  const e=event(6),help=await f.active.handle({...e,data:{...e.data,text:',help'}});
+  assert.ok(help.some(line=>line.startsWith(',join ')));
+  assert.doesNotMatch(help.join(' '),/desktop|browser probe|,fork|,sleep|,wake/);
+  assert.equal(f.calls,1);
  }finally{await f.close();}
 });
 test('provider rejection reports a bounded notice and does not block a later prompt or replay completed tools',async()=>{
@@ -113,9 +116,6 @@ test('import dry run is read-only, cutover and content conflicts fail closed',as
  const changed={...s,instructions:'changed'};await assert.rejects(importSnapshot(j.harness,changed,{...fence,snapshotHash:await snapshotHash(changed)}),/import_conflict/);
  const c=(await j.harness.conversation(id,ctx))!;assert.equal((await c.entries({},100,undefined,ctx)).items.length,2);
  }finally{await j.close();}
-});
-test('desktop fencing persists, rejects stale release and does not expire uncertain work',()=>{
- const {db,sql}=database();try{let l=new DesktopLedger(sql);const ticket=l.acquire('one');l=new DesktopLedger(sql);assert.throws(()=>l.acquire('two'),/reconciliation/);l.settle(ticket,false);assert.throws(()=>l.acquire('three'),/reconciliation/);l.reconcile(ticket);const newer=l.acquire('two');assert.ok(newer.fence>ticket.fence);assert.throws(()=>l.settle(ticket,true),/fence_rejected/);}finally{db.close();}
 });
 test('model and tool budgets are durable pre-call limits, not advisory hooks',async()=>{
  const s=snapshot();s.policy.modelRequests=1;s.tools=[{name:'read',description:'read',inputSchema:{type:'object',properties:{}},target:'irc'}];
@@ -163,29 +163,6 @@ test('legacy goal submit reaches human review without granting another provider 
  }finally{await f.close();}
 });
 
-test('healthy desktop contention does not poison the losing session',async()=>{
- const s=snapshot();s.desktopBinding={kind:'existing',desktopId:'desk-one'};s.desktopId='desk-one';s.tools=[{name:'run_js',description:'existing tool',inputSchema:{type:'object',properties:{}},target:'desktop'}];
- const f=await fixture(s);try{
-  const owner=f.ledger.acquire('other-healthy-agent');
-  f.faux.setResponses([fauxAssistantMessage([fauxToolCall('run_js',{})],{stopReason:'toolUse'}),fauxAssistantMessage('Desktop busy; no action performed.')]);
-  assert.deepEqual(await f.active.handle(event()),['Desktop busy; no action performed.']);assert.equal(f.calls,0);
-  f.ledger.settle(owner,true);await f.reopen();
-  f.faux.setResponses([fauxAssistantMessage([fauxToolCall('run_js',{})],{stopReason:'toolUse'}),fauxAssistantMessage('done')]);
-  assert.deepEqual(await f.active.handle(event(2)),['done']);assert.equal(f.calls,1);
-  assert.equal(f.lockDb.sql.all('SELECT state FROM cuse_desktop')[0].state,'idle');
- }finally{await f.close();}
-});
-test('lost acquire response remains uncertain and never replays the tool',async()=>{
- const s=snapshot();s.desktopBinding={kind:'existing',desktopId:'desk-one'};s.desktopId='desk-one';s.tools=[{name:'run_js',description:'existing tool',inputSchema:{type:'object',properties:{}},target:'desktop'}];
- const f=await fixture(s);try{
-  let attempts=0;f.options.desktop.tryAcquire=async id=>{attempts++;f.ledger.tryAcquire(id);throw Error('lost response');};
-  f.faux.setResponses([fauxAssistantMessage([fauxToolCall('run_js',{})],{stopReason:'toolUse'}),fauxAssistantMessage('Ownership is uncertain; no tool was dispatched.')]);
-  assert.match((await f.active.handle(event())).join(' '),/uncertain/);assert.equal(f.calls,0);assert.equal(attempts,1);
-  assert.equal(f.lockDb.sql.all('SELECT state FROM cuse_desktop')[0].state,'held');
-  await f.reopen();f.faux.setResponses([fauxAssistantMessage([fauxToolCall('run_js',{})],{stopReason:'toolUse'}),fauxAssistantMessage('Still fenced.')]);await f.active.handle(event(2));assert.equal(f.calls,0);assert.equal(attempts,1);assert.equal(f.faux.state.callCount,4);
- }finally{await f.close();}
-});
-
 test('native pre-intent hooks checkpoint long turns across slices without repeating or skipping tools',async()=>{
  const s=snapshot();s.policy.modelRequests=1;s.policy.toolCalls=1;s.tools=[{name:'read',description:'read',inputSchema:{type:'object',properties:{}},target:'irc'}];
  const f=await fixture(s);try{
@@ -213,6 +190,7 @@ test('failed IRC inspection does not fence later writes after reopen',async()=>{
 
 test('IRC inspection remains available without releasing an uncertain write',async()=>{
  const s=snapshot();s.tools=['weechat_buffers','weechat_msg'].map(name=>({name,description:name,inputSchema:{type:'object',properties:{}},target:'irc' as const}));
+ s.tools.push({name:'run_js',description:'Historical desktop tool',inputSchema:{type:'object'},target:'desktop'});
  const f=await fixture(s);try{
  let reads=0,writes=0;f.options.gateway.call=async(_target?:string,name?:string)=>{if(name==='weechat_msg'){writes++;throw Error('unknown');}reads++;return {content:[{type:'text',text:'channel inspected'}]};};
  const turn=(name:string)=>[fauxAssistantMessage([fauxToolCall(name,{})],{stopReason:'toolUse'}),fauxAssistantMessage('done')];
@@ -222,8 +200,29 @@ test('IRC inspection remains available without releasing an uncertain write',asy
  }finally{await f.close();}
 });
 
-test('legacy held IRC read recovers exact operation without a desktop lock and is idempotent',async()=>{
- const {defineDocFamily}=await import('@earendil-works/pi-durable');const {objectKey}=await import('../src/protocol.ts');
+test('reopen clears a guard tied to a terminal desktop task',async()=>{
+ const Halt=defineDocFamily<{halted:boolean;pending:string[]},null>({family:true,kind:'cuse.halt',version:1,scope:'session',initial:()=>({halted:false,pending:[]})});
+ const s=snapshot();s.tools=[
+  {name:'run_js',description:'Historical desktop tool',inputSchema:{type:'object'},target:'desktop'},
+  {name:'weechat_msg',description:'Send a message',inputSchema:{type:'object'},target:'irc'},
+ ];
+ const f=await fixture(s);try{
+  const key=objectKey(s.route),conversationId=f.active.conversationId;
+  const call=fauxToolCall('run_js',{});
+  const taskId=await f.active.harness.commit(async tx=>{
+   const assistant=await tx.appendEntry(AssistantEntry,conversationId,{model:[fauxAssistantMessage([call],{stopReason:'toolUse'})]});
+   return tx.createTask(ToolTask,{kind:'model',assistant:assistant.id,callId:call.id},{ownership:{kind:'conversation'},conversationId});
+  },ctx);
+  await f.active.harness.waitForTask(taskId,ctx);
+  await f.active.harness.commit(async tx=>{const g=await tx.doc(Halt,key,null);g.halted=true;g.pending=[key+':'+taskId];},ctx);
+  await f.reopen();
+  f.faux.setResponses([fauxAssistantMessage([fauxToolCall('weechat_msg',{})],{stopReason:'toolUse'}),fauxAssistantMessage('IRC works')]);
+  assert.deepEqual(await f.active.handle(event()),['IRC works']);
+  assert.equal(f.calls,1);
+ }finally{await f.close();}
+});
+
+test('legacy held IRC read recovers the exact operation and is idempotent',async()=>{
  const Halt=defineDocFamily<{halted:boolean;pending:string[]},null>({family:true,kind:'cuse.halt',version:1,scope:'session',initial:()=>({halted:false,pending:[]})});
  const s=snapshot();s.tools=[{name:'weechat_buffers',description:'read',inputSchema:{type:'object',properties:{}},target:'irc'}];
  const f=await fixture(s);try{
@@ -257,7 +256,7 @@ test('restricted peer denial is durable and terminal, preserves payload, and doe
  (f.options as any).peers={receive:async()=>{receives++;return {kind:'question'};},answer:async()=>{answers++;}};
  const e=event();e.data.nick='PEER';e.data.text=f.options.snapshot.route.nick+': cuse-peer-v1 '+ 'a'.repeat(64)+' 0/1 e30=';
  const key=objectKey(f.options.snapshot.route)+':'+e.eventId;
- const inbox=new InboxStore(f.lockDb.sql,f.options.snapshot.route);
+ const inbox=new InboxStore(f.automationDb.sql,f.options.snapshot.route);
  inbox.accept(e,'peer-envelope');inbox.accept(event(2),'human');
  const runner=new Runner(inbox,{run:async(job,_checkpoint,signal)=>f.active.handle(JSON.parse(job.payload),signal)});
  await runner.step();
@@ -265,14 +264,14 @@ test('restricted peer denial is durable and terminal, preserves payload, and doe
  const receipt=await f.active.harness.snapshot(RestrictedPeerDenial,key,ctx);
  assert.deepEqual(receipt,{outcome:'denied_without_dispatch'});
  assert.equal(receives,0);assert.equal(answers,0);assert.equal(f.faux.state.callCount,0);
- assert.equal(f.lockDb.sql.all('SELECT COUNT(*) AS n FROM cuse_effects')[0].n,0);
+ assert.equal(f.automationDb.sql.all('SELECT COUNT(*) AS n FROM cuse_effects')[0].n,0);
  await f.reopen();assert.deepEqual(await f.active.handle(e),[]);
  assert.deepEqual(await f.active.harness.snapshot(RestrictedPeerDenial,key,ctx),receipt);
  assert.equal(receives,0);assert.equal(answers,0);
  f.faux.setResponses([fauxAssistantMessage('ordinary message works')]);
  await runner.step();assert.equal(inbox.job(event(2).eventId)?.state,'done');assert.equal(f.faux.state.callCount,1);
  assert.equal(inbox.job(e.eventId)?.payload,JSON.stringify(e));
- assert.equal(f.lockDb.sql.all('SELECT COUNT(*) AS n FROM cuse_effects WHERE event=?',e.eventId)[0].n,0);
+ assert.equal(f.automationDb.sql.all('SELECT COUNT(*) AS n FROM cuse_effects WHERE event=?',e.eventId)[0].n,0);
  }finally{await f.close();}
 });
 

@@ -6,8 +6,9 @@ import {recoveryDiagnostic,runRecoveryDiagnostic,type DiagnosticRequest,type Dia
 import {subscriptionRecovery,type RecoveryEnvironment} from './recovery-config.ts';
 import {partialSaveIntervalMs} from './progress.ts';
 import {modelRequestFetch} from './model-fetch.ts';
+import quickJsWasm from 'quickjs-wasi/quickjs.wasm';
+import {runJs} from './run-js.ts';
 import {ChatGPTLogin} from './chatgpt-login.ts';
-import {desktopViewerUrl} from '../../src/desktop-presentation.ts';
 import {workerCodexFetch} from './codex-encoding.worker.ts';
 import {operateModelAuth} from './model-auth-operator.ts';
 import {routeBindings,modelSettings,authProfile} from "./agent-bindings.ts";
@@ -16,7 +17,6 @@ import {operate,decodeOperator} from './operator.ts';
 import {ChannelProvisioner,type ChannelPlan} from './channels.ts';
 import {subscribe} from './subscriptions.ts';
 import {DurableGoalTopics} from './goal-topics.ts';
-import {DesktopLifecycle,provisionDesktop,type DesktopAccess,type DesktopAction} from "./lifecycle.ts";
 import {parseCommand,mentionText,type IrcCommand} from "../../src/commands.ts";
 import {Automations} from "./automations.ts";
 import {CredentialVault,credentialKey} from "./credentials.ts";
@@ -27,7 +27,6 @@ import { boundedBody,digest,IntakeError,objectKey,parseEvent,validateRoute,verif
 import { InboxStore,type Sql,type Row } from "./store.ts";
 import {ActiveSession} from "./active.ts";
 import {dryRun,type Snapshot,type Fence} from "./migration.ts";
-import {DesktopLedger,type Ticket,type AcquireResult} from "./desktop-coordinator.ts";
 import {configuredModels} from "./models.ts";
 import {gateway,type Access} from "./gateway.ts";
 import {withMcp,dispatchReply,dispatchChannelAction,readTopic,verifyJoined,readChannel,inspectReplyAdapter} from "./mcp.ts";
@@ -63,7 +62,6 @@ export interface Env extends RecoveryEnvironment {
   MODEL_CONFIG?:string;
   MODEL_CREDENTIAL_KEY?:string;
   MODEL_AUTHORITY:DurableObjectNamespace<ModelAuthority>;
-  DESKTOPS:DurableObjectNamespace<DesktopCoordinator>;
 }
 export default {
   async scheduled(_event:ScheduledController,env:Env):Promise<void> {
@@ -153,7 +151,7 @@ export class AgentSession extends DurableObject<Env> {
         this.inbox.recover();
         const prepared=this.prepared();
         // Pi request IDs resume the same submission. Unsafe tools never replay;
-        // any uncertain remote action retains its durable desktop lock.
+        // uncertain IRC effects retain their durable recovery guards.
         this.sql.all("UPDATE cuse_inbox SET state='pending' WHERE state='blocked' AND error='interrupted'");
         if(!prepared)await this.openJournal();
         await ctx.storage.setAlarm(Date.now()+1000);
@@ -250,9 +248,9 @@ export class AgentSession extends DurableObject<Env> {
     const prepared=this.prepared(),binding=this.binding();
     if(!prepared || !binding?.access || binding.access.enabledHash!==prepared.fence.snapshotHash)throw Error("activation_review_required");
     const interval=partialSaveIntervalMs(this.env.CUSE_PARTIAL_SAVE_INTERVAL_MS);
-    const desktop=prepared.snapshot.desktopId?this.env.DESKTOPS.get(this.env.DESKTOPS.idFromName(prepared.snapshot.desktopId)):undefined;
     this.active=await ActiveSession.open(await openDurableObjectSqliteStorage(this.ctx.storage),{
-      ...prepared,automations:this.automation(),peers:this.createPeers(prepared.snapshot,binding.access),control:(command,id)=>this.control(command,id),models:this.createModels(),gateway:this.createGateway(prepared.snapshot,binding.access),desktop,
+      ...prepared,automations:this.automation(),peers:this.createPeers(prepared.snapshot,binding.access),control:(command,id)=>this.control(command,id),models:this.createModels(),gateway:this.createGateway(prepared.snapshot,binding.access),
+      runJs:(code,signal)=>runJs(quickJsWasm,code,signal),
       partialSaveIntervalMs:interval,restrictedIrc:this.restrictedIrc,managedJs:this.managedJs,
       slice:{capacity:30,durationMs:150000},turnLimits:{models:64,tools:256},
       allowUnauthenticatedCommands:!!this.env.CUSE_OWNER_PROFILE,modelFetchFor:api=>this.createModelFetch(api),wake:at=>this.ctx.storage.setAlarm(at),report:code=>console.error(JSON.stringify({code})),
@@ -324,16 +322,10 @@ export class AgentSession extends DurableObject<Env> {
     const settings=modelSettings(this.env,this.inbox?.route);return configuredModels(settings.secrets,settings.config,undefined,(authority||this.env.CUSE_OWNER_PROFILE)?provider=>provider==='openai' && this.env.CUSE_OWNER_PROFILE?this.ownerAuthority().resolveOpenAI():authority?.resolve(provider)??Promise.resolve(undefined):undefined);
   }
   protected createModelFetch(api:string):typeof fetch{return modelRequestFetch(api,workerCodexFetch);}
-  protected createGateway(snapshot:Snapshot,access:Access){return gateway(snapshot,access,snapshot.desktopId?()=>this.desktopState():undefined,fetch,this.restrictedIrc,this.managedJs);}
-  private desktopCoordinator(){const id=this.prepared()?.snapshot.desktopId;return id?this.env.DESKTOPS.get(this.env.DESKTOPS.idFromName(id)):undefined;}
-  private async desktopState():Promise<{id:string|null;paused:boolean}>{const id=this.prepared()?.snapshot.desktopId;return id?this.desktopCoordinator()!.current(id):{id:null,paused:false};}
+  protected createGateway(snapshot:Snapshot,access:Access){return gateway(snapshot,access,this.restrictedIrc,this.managedJs);}
   private async control(command:IrcCommand,id:string):Promise<string[]>{
     const binding=this.binding();if(!binding?.access)throw Error('control_binding_required');
     if(command.kind==='sessions')return [...Object.values(routeBindings(this.env)),...(this.env.CHANNELS?await this.env.CHANNELS.get(this.env.CHANNELS.idFromName('registry')).list():[])].map(b=>`${b.route.agent} / ${b.route.channel}: nick ${b.route.nick}, profile ${b.route.profile}`);
-    if(command.kind==='desktop' && command.action==='ls'){
-      const bindings=[...Object.values(routeBindings(this.env)),...(this.env.CHANNELS?await this.env.CHANNELS.get(this.env.CHANNELS.idFromName('registry')).list():[])];
-      return Promise.all(bindings.map(async b=>{const id=b.access?.desktop?.id;const current=id?await this.env.DESKTOPS.get(this.env.DESKTOPS.idFromName(id)).current(id):{id:null,paused:false};return `${b.route.agent} / ${b.route.channel}: desktop ${current.id??'none'}${current.paused?' (paused)':''}${current.id?' — '+desktopViewerUrl(current.id,b.access?.desktop?.appUrl):''}`;}));
-    }
     if(command.kind==='join' || command.kind==='part'){
       const channels=command.kind==='join'?command.channels:[command.channel];const bindings=[...Object.values(routeBindings(this.env)),...(this.env.CHANNELS?await this.env.CHANNELS.get(this.env.CHANNELS.idFromName('registry')).list():[])];
       const replies:string[]=[];
@@ -342,11 +334,7 @@ export class AgentSession extends DurableObject<Env> {
         const stub=this.env.SESSIONS.get(this.env.SESSIONS.idFromName(objectKey(target.route)));replies.push(await (objectKey(target.route)===objectKey(binding.route)?this.membership(command.kind,id+':'+channel):stub.membership(command.kind,id+':'+channel)));
       }return replies;
     }
-    const action=command.kind==='desktop'?(command.action==='ls'?'status':command.action):command.kind==='sleep'?'sleep':command.kind==='wake'?'wake':command.kind==='desktop-destroy'?command.action:undefined;
-    if(!action)throw Error('control_command_invalid');
-    if(!binding.access.desktop || !this.desktopCoordinator())return ['No desktop is bound.'];
-    const reply=await this.desktopCoordinator()!.action(binding.access.desktop,action,id,command.kind==='desktop-destroy'?command.confirmId:undefined);
-    return [reply];
+    throw Error('control_command_invalid');
   }
   /** Internal routing RPC. Never allocates identities or subscriptions implicitly. */
   async membership(action:'join'|'part',id:string):Promise<string>{
@@ -381,14 +369,13 @@ export class AgentSession extends DurableObject<Env> {
   private effectsBlocked():boolean{return !!this.inbox && this.sql.all("SELECT 1 FROM cuse_effects WHERE state IN ('sending','uncertain') LIMIT 1").length>0;}
   private async refreshAlarm():Promise<void>{
     return this.enqueue(async()=>{
-      const head=this.inbox?this.sql.all("SELECT state,due,origin FROM cuse_inbox WHERE state NOT IN ('done','cancelled') ORDER BY CASE WHEN origin='control' THEN 0 ELSE 1 END,position LIMIT 1")[0]:undefined;
+      const head=this.inbox?this.sql.all("SELECT state,due FROM cuse_inbox WHERE state NOT IN ('done','cancelled') ORDER BY CASE WHEN origin='control' THEN 0 ELSE 1 END,position LIMIT 1")[0]:undefined;
       const due=this.renewal.deadline();const times:number[]=[];
       if(due!==undefined)times.push(due);
       const canRun=!this.prepared() || (this.renewal.valid(Date.now()) && !this.effectsBlocked());
-      const desktopPaused=this.prepared()?(await this.desktopState()).paused:false;
       const joined=this.sql.all("SELECT value FROM cuse_manifest WHERE key='joined'")[0]?.value!=='no';
       const schedule=canRun && joined && this.prepared()?this.automation().deadline():undefined;if(schedule!==undefined)times.push(schedule);
-      if(canRun && joined && (!desktopPaused || head?.origin==='control') && (head?.state==='pending' || head?.state==='running'))times.push(Math.max(Date.now()+1000,Number(head.due)));
+      if(canRun && joined && (head?.state==='pending' || head?.state==='running'))times.push(Math.max(Date.now()+1000,Number(head.due)));
       if(canRun && joined && this.pendingLogin())times.push(Date.now()+1000);
       if(canRun && this.inbox && this.sql.all("SELECT 1 FROM cuse_effects WHERE state='pending' LIMIT 1").length)times.push(Date.now()+1000);
       if(times.length)await this.ctx.storage.setAlarm(Math.max(Date.now()+1000,Math.min(...times)));else await this.ctx.storage.deleteAlarm();
@@ -418,8 +405,6 @@ export class AgentSession extends DurableObject<Env> {
         if(this.sql.all("SELECT 1 FROM cuse_effects WHERE state='pending' LIMIT 1").length){
           await this.inbox.sendOne(async payload=>this.sendReply(binding!,JSON.parse(payload).text));return;
         }
-        const head=this.sql.all("SELECT origin FROM cuse_inbox WHERE state NOT IN ('done','cancelled') ORDER BY CASE WHEN origin='control' THEN 0 ELSE 1 END,position LIMIT 1")[0];
-        if((await this.desktopState()).paused && head?.origin!=='control')return;
         await this.runner!.step(Date.now(),prepared.snapshot.policy.timeoutMs);
         // Topic permissions or uncertainty never fault agent work.
         if(binding?.access?.fullControl && binding.access.exclusiveProfile && (this.automation().goals.read(this.automation().channel) || this.sql.all("SELECT name FROM sqlite_master WHERE type='table' AND name='cuse_goal_topic'").length)){
@@ -440,19 +425,8 @@ export class AgentSession extends DurableObject<Env> {
     }finally{await this.refreshAlarm();console.log(JSON.stringify({code:"inbox_counts",states:this.inbox.summary()}));}
   }
 }
-export class DesktopCoordinator extends DurableObject<Env>{
-  private ledger:DesktopLedger;
-  private lifecycle:DesktopLifecycle;
-  constructor(ctx:DurableObjectState,env:Env){super(ctx,env);this.ledger=new DesktopLedger({all:(q,...p)=>ctx.storage.sql.exec(q,...p).toArray() as Row[],transaction:fn=>ctx.storage.transactionSync(fn)});this.lifecycle=new DesktopLifecycle(this.ledger.sql,this.ledger);}
-  async provision(access:DesktopAccess,id:string):Promise<string>{return provisionDesktop(this.ledger.sql,this.ledger,access,id);}
-  async current(initial:string){return this.lifecycle.current(initial);}
-  async action(access:DesktopAccess,action:DesktopAction,id:string,confirmId?:string):Promise<string>{return this.lifecycle.action(access,action,id,confirmId,fetch,access.provision?this.env.DESKTOPS.get(this.env.DESKTOPS.idFromName('provision:'+access.provision.namespace)):undefined);}
-  async acquire(operation:string):Promise<Ticket>{return this.ledger.acquire(operation);}
-  async tryAcquire(operation:string):Promise<AcquireResult>{return this.ledger.tryAcquire(operation);}
-  async reconcileRead(operation:string):Promise<void>{this.ledger.reconcileRead(operation);}
-  async verify(ticket:Ticket):Promise<void>{this.ledger.verify(ticket);}
-  async settle(ticket:Ticket,knownComplete:boolean):Promise<void>{this.ledger.settle(ticket,knownComplete);}
-}
+/** Preserve the v1 migration class and its historical storage. */
+export class DesktopCoordinator extends DurableObject<Env>{}
 
 function isStop(snapshot:Snapshot,event:MessageEvent):boolean{
   if(snapshot.route.channel!==snapshot.route.agent)return false;
@@ -512,7 +486,6 @@ export class ChannelRegistry extends DurableObject<Env>{
  protected channelIO():import('./channels.ts').ChannelIO{return {
    join:p=>withMcp(p.binding.access!.mcp,c=>dispatchChannelAction(c,p.bootstrap,'join',undefined,p.binding.route.channel)),
    verify:(p,after)=>withMcp(p.binding.access!.mcp,async c=>{for(let n=0;;n++){try{await verifyJoined(c,p.binding.route,after);return;}catch(error){if(n>=19 || (error instanceof Error && error.message==='identity_mapping_changed'))throw error;await new Promise(resolve=>setTimeout(resolve,250));}}}),
-   desktop:p=>{const a=p.binding.access!.desktop;if(!a?.provision)throw Error('desktop_provision_review_required');return this.env.DESKTOPS.get(this.env.DESKTOPS.idFromName('provision:'+a.provision.namespace)).provision(a,p.key);},
    subscribe:p=>withMcp(p.binding.access!.mcp,(_c,rpc)=>subscribe(rpc,{...p.binding.subscription!,secret:p.binding.secret})),
    install:(b,s,f,g)=>this.env.SESSIONS.get(this.env.SESSIONS.idFromName(objectKey(s.route))).install(b,s,f,g),
   };

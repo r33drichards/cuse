@@ -1,22 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {gateway} from '../src/gateway.ts';
+import {gateway,runtimeToolSpecs} from '../src/gateway.ts';
 import {route} from './helpers.ts';
 import type {Snapshot} from '../src/migration.ts';
 
-test('Worker uses native desktop handshake once across tool calls and does not replay uncertain dispatch',async()=>{
- const s={route,desktopId:'desk',policy:{timeoutMs:3000}} as Snapshot;s.tools=[{name:'run_js',description:'script',inputSchema:{type:'object'},target:'desktop'}];
- const methods:string[]=[];let fail=false;
- const f:typeof fetch=async(_input,init)=>{
-  const body=JSON.parse(String(init?.body));methods.push(body.method);
-  if(body.method==='notifications/initialized')return new Response(null,{status:202});
-  if(fail && body.method==='tools/call')throw Error('transport lost after dispatch');
-  return Response.json({jsonrpc:'2.0',id:body.id,result:body.method==='initialize'?{protocolVersion:'2025-06-18',capabilities:{}}:{content:[{type:'text',text:'ok'}]}},{headers:{'Mcp-Session-Id':'synthetic-session'}});
- };
- const g=gateway(s,{mcp:{url:'https://example.invalid',bearer:'synthetic'} as any,fullControl:true,exclusiveProfile:true,desktop:{id:'desk',baseUrl:'https://example.invalid',bearer:'synthetic'}},undefined,f);
- await g.call('desktop','run_js',{code:'1'},new AbortController().signal);
- await g.call('desktop','run_js',{code:'2'},new AbortController().signal);
- assert.deepEqual(methods,['initialize','notifications/initialized','tools/call','tools/call']);
- fail=true;await assert.rejects(g.call('desktop','run_js',{code:'3'},new AbortController().signal),/desktop_tool_uncertain/);
- assert.equal(methods.filter(m=>m==='tools/call').length,3);
+test('Worker gateway refuses retired tools from historical snapshots',async t=>{
+ const fetch=t.mock.method(globalThis,'fetch',async()=>{throw Error('unexpected network request');});
+ const tools:Snapshot['tools']=[
+  {name:'run_js',description:'Historical desktop script',inputSchema:{type:'object'},target:'desktop'},
+  {name:'desktop_control',description:'Historical desktop control',inputSchema:{type:'object'},target:'host'},
+  {name:'weechat_buffers',description:'Inspect IRC',inputSchema:{type:'object'},target:'irc'},
+ ];
+ const snapshot={route,tools,policy:{timeoutMs:3000}} as Snapshot;
+ const access={mcp:{endpoint:'https://example.invalid/mcp',bearer:'synthetic'},fullControl:false};
+ assert.deepEqual(runtimeToolSpecs(tools).map(t=>t.name),['weechat_buffers']);
+ const g=gateway(snapshot,access);
+ await assert.rejects(g.call('desktop' as 'irc','run_js',{code:'console.log(42)'}),/tool_not_configured/);
+ await assert.rejects(g.call('irc','run_js',{}),/tool_not_configured/);
+ await assert.rejects(g.call('irc','desktop_control',{}),/tool_not_configured/);
+ assert.equal(fetch.mock.callCount(),0);
 });

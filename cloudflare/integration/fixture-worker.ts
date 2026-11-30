@@ -2,7 +2,7 @@ import {configuredModels} from '../src/models.ts';
 import {modelRequestFetch} from '../src/model-fetch.ts';
 import {PeerMailbox} from '../src/legacy/peers.ts';
 import type {Access} from '../src/gateway.ts';
-import {TestModelAuthority,TestChannelRegistry,exerciseSkills} from './capability-fixture.ts';
+import {TestModelAuthority,TestChannelRegistry} from './capability-fixture.ts';
 export {TestModelAuthority,TestChannelRegistry};
 // Test-only entrypoint. Never referenced by production wrangler.jsonc.
 import ingress,{AgentSession,DesktopCoordinator,type Env,type Binding} from '../src/worker.ts';
@@ -60,28 +60,31 @@ export class TestAgentSession extends AgentSession {
     if((this.env as any).TEST_SUBSCRIPTION_RECOVERY){const faux=fauxProvider({models:[{id:'chosen'}]});faux.setResponses([()=>{this.count('model');return fauxAssistantMessage('Recovered queued work.');}]);const models=createModels();models.setProvider(faux.provider);return models;}
     if((this.env as any).TEST_NATIVE_RESPONSES==='true')return configuredModels({OPENAI_API_KEY:'synthetic-subscription-access'});
     const faux=fauxProvider({models:(this.env as any).TEST_MANY_MODELS==='true'?Array.from({length:20},(_,n)=>({id:n?'synthetic-'+n:'chosen'})):[{id:'chosen'}]});
-    if((this.env as any).TEST_READ_RECOVERY==='true'){
-      const probe="console.log((await mcp.callTool('browser','browser_execute',{tab:'cuse2-railway',operations:[{type:'evaluate',params:{script:'({url:location.href,text:document.body.innerText.slice(0,16000)})'}}]})).content[0].text);";
-      faux.setResponses(Array.from({length:20},()=>()=>{this.count('model');const n=Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM test_calls WHERE kind='model'").one().n);return n===1||n===3?fauxAssistantMessage([fauxToolCall('run_js',{code:n===1?probe:"console.log('recovered')"})],{stopReason:'toolUse'}):fauxAssistantMessage('Recovery test reply.');}));const models=createModels();models.setProvider(faux.provider);return models;
-    }
     if((this.env as any).TEST_LEGACY_GOAL==='true'){
       faux.setResponses([()=>{this.count('model');return fauxAssistantMessage([fauxToolCall('goal_update',{action:'task',id:'objective',state:'done',evidence:[{kind:'inspection',ref:'synthetic evidence',result:'pass'}]})],{stopReason:'toolUse'});},()=>{this.count('model');return fauxAssistantMessage([fauxToolCall('goal_update',{action:'submit'})],{stopReason:'toolUse'});},()=>{this.count('model');return fauxAssistantMessage('must not run after review');}]);const models=createModels();models.setProvider(faux.provider);return models;
     }
     if((this.env as TestEnv & {TEST_LEGACY?:string}).TEST_LEGACY==='true'){
-      const calls=[['goal_status',{}],['agent_list',{}],['agent_ask',{channel:'#other',question:'synthetic question'}],['irc_send',{channel:'#other',text:'synthetic notice'}],['goal_update',{action:'submit'}],['desktop_control',{action:'status'}],...['run_js','get_artifact','get_artifact_upload_url','list_artifacts'].map(name=>[name,{}])];
-      faux.setResponses(Array.from({length:30},()=>()=>{
+      const calls=[['goal_status',{}],['agent_list',{}],['agent_ask',{channel:'#other',question:'synthetic question'}],['irc_send',{channel:'#other',text:'synthetic notice'}],['goal_update',{action:'submit'}],['weechat_msg',{}],['run_js',{code:'console.log(6 * 7)'}]];
+      faux.setResponses(Array.from({length:30},()=>context=>{
         this.count('model');this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_model_round(id TEXT PRIMARY KEY,n INTEGER)');
         const id=String(this.ctx.storage.sql.exec("SELECT id FROM cuse_inbox WHERE state IN ('pending','running') ORDER BY position LIMIT 1").toArray()[0]?.id);
         this.ctx.storage.sql.exec('INSERT INTO test_model_round VALUES (?,1) ON CONFLICT(id) DO UPDATE SET n=n+1',id);
         const n=Number(this.ctx.storage.sql.exec('SELECT n FROM test_model_round WHERE id=?',id).toArray()[0].n);
-        return n===1?fauxAssistantMessage(calls.map(([name,args])=>fauxToolCall(name as string,args as any)),{stopReason:'toolUse'}):fauxAssistantMessage('compatibility reply');
+        if(n===1){
+          const names=getCurrentTools(context.messages).map(tool=>tool.name);
+          if(!names.includes('run_js') || names.some(name=>['desktop_control','get_artifact','list_artifacts','get_artifact_upload_url'].includes(name)))throw Error('legacy_tool_catalog');
+          return fauxAssistantMessage(calls.map(([name,args])=>fauxToolCall(name as string,args as any)),{stopReason:'toolUse'});
+        }
+        const result=context.messages.slice().reverse().find(message=>message.role==='toolResult' && message.toolName==='run_js');
+        if(result?.role!=='toolResult' || result.isError || !result.content.some(block=>block.type==='text' && block.text.trim()==='42'))throw Error('run_js_result_missing');
+        return fauxAssistantMessage('compatibility reply');
       }));const models=createModels();models.setProvider(faux.provider);return models;
     }
     if((this.env as any).TEST_LONG_TURN==='true'){
-      faux.setResponses(Array.from({length:30},()=>()=>{this.count('model');const n=Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM test_calls WHERE kind='model'").toArray()[0].n);return n<=12?fauxAssistantMessage([fauxToolCall('run_js',{step:n})],{stopReason:'toolUse'}):fauxAssistantMessage('Twelve steps completed.');}));const models=createModels();models.setProvider(faux.provider);return models;
+      faux.setResponses(Array.from({length:30},()=>()=>{this.count('model');const n=Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM test_calls WHERE kind='model'").toArray()[0].n);return n<=12?fauxAssistantMessage([fauxToolCall('weechat_msg',{step:n})],{stopReason:'toolUse'}):fauxAssistantMessage('Twelve steps completed.');}));const models=createModels();models.setProvider(faux.provider);return models;
     }
     if((this.env as TestEnv & {TEST_SIMPLE?:string}).TEST_SIMPLE==='true'){faux.setResponses(Array.from({length:20},()=>()=>{this.count('model');return fauxAssistantMessage('scheduled reply');}));const models=createModels();models.setProvider(faux.provider);return models;}
-    faux.setResponses([()=>{this.count('model');return fauxAssistantMessage([fauxToolCall('run_js',{})],{stopReason:'toolUse'});},()=>{this.count('model');return fauxAssistantMessage('synthetic reply '.repeat(60));}]);
+    faux.setResponses([()=>{this.count('model');return fauxAssistantMessage([fauxToolCall('weechat_msg',{})],{stopReason:'toolUse'});},()=>{this.count('model');return fauxAssistantMessage('synthetic reply '.repeat(60));}]);
     const models=createModels();models.setProvider(faux.provider);return models;
   }
   protected createModelFetch(api:string):typeof fetch{
@@ -103,8 +106,8 @@ export class TestAgentSession extends AgentSession {
     });
   }
   protected createPeers(snapshot:Snapshot,access:Access){if((this.env as any).TEST_LEGACY!=='true')return super.createPeers(snapshot,access);return new PeerMailbox(this.sql,snapshot.route,snapshot.compatibility!.peers!,{busy:async()=>false,send:async()=>{this.count('peer-send');}});}
-  protected createGateway():ToolGateway{return {call:async(_target,_name,args)=>{this.count('tool');if((this.env as any).TEST_MANAGED_JS==='true'){this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_managed_calls(name TEXT,args TEXT)');this.ctx.storage.sql.exec('INSERT INTO test_managed_calls VALUES (?,?)',_name,JSON.stringify(args));}if((this.env as any).TEST_READ_RECOVERY==='true' && String(args.code).includes('browser_execute'))throw Error('synthetic_read_timeout');if((this.env as TestEnv & {TEST_HOLD_TOOL?:string}).TEST_HOLD_TOOL==='true')await new Promise(()=>{});return {content:[{type:'text',text:'synthetic result'}]};}};}
-  protected async sendReply(_binding:Binding,_text:string):Promise<void>{if((this.env as any).TEST_GAP_ACK==='true'){this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_gap_replies(text TEXT,full_control INTEGER)');this.ctx.storage.sql.exec('INSERT INTO test_gap_replies VALUES (?,?)',_text,_binding.access?.fullControl?1:0);}if((this.env as any).TEST_READ_RECOVERY==='true'||(this.env as any).TEST_SUBSCRIPTION_RECOVERY){this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_replies(text TEXT)');this.ctx.storage.sql.exec('INSERT INTO test_replies VALUES (?)',_text);}if((this.env as any).TEST_NATIVE_RESPONSES==='true'){this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_native_replies(text TEXT)');this.ctx.storage.sql.exec('INSERT INTO test_native_replies VALUES (?)',_text);}if((this.env as any).TEST_SINGLE_REPLY_ALARM==='true' && ++this.sendsThisAlarm>12)throw Error('external_request_budget_exhausted');this.count('send');}
+  protected createGateway():ToolGateway{return {call:async(_target,_name,args)=>{this.count('tool');if((this.env as any).TEST_MANAGED_JS==='true'){this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_managed_calls(name TEXT,args TEXT)');this.ctx.storage.sql.exec('INSERT INTO test_managed_calls VALUES (?,?)',_name,JSON.stringify(args));}if((this.env as TestEnv & {TEST_HOLD_TOOL?:string}).TEST_HOLD_TOOL==='true')await new Promise(()=>{});return {content:[{type:'text',text:'synthetic result'}]};}};}
+  protected async sendReply(_binding:Binding,_text:string):Promise<void>{if((this.env as any).TEST_GAP_ACK==='true'){this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_gap_replies(text TEXT,full_control INTEGER)');this.ctx.storage.sql.exec('INSERT INTO test_gap_replies VALUES (?,?)',_text,_binding.access?.fullControl?1:0);}if((this.env as any).TEST_SUBSCRIPTION_RECOVERY){this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_replies(text TEXT)');this.ctx.storage.sql.exec('INSERT INTO test_replies VALUES (?)',_text);}if((this.env as any).TEST_NATIVE_RESPONSES==='true'){this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_native_replies(text TEXT)');this.ctx.storage.sql.exec('INSERT INTO test_native_replies VALUES (?)',_text);}if((this.env as any).TEST_SINGLE_REPLY_ALARM==='true' && ++this.sendsThisAlarm>12)throw Error('external_request_budget_exhausted');this.count('send');}
   protected async renew(binding:Binding,method:string,params:Record<string,unknown>):Promise<unknown>{
     if((this.env as any).TEST_SUBSCRIPTION_RECOVERY){
       if(method!=='events/subscribe' || params.cursor!=='producer-ack-1')throw Error('recovery_cursor_required');
@@ -126,7 +129,6 @@ export class TestAgentSession extends AgentSession {
     this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS test_replies(text TEXT)');
     return {...await this.stats(),grant:this.ctx.storage.sql.exec('SELECT state,attempts,due FROM cuse_grant').toArray(),audits:this.ctx.storage.sql.exec('SELECT incarnation,generation,reason FROM cuse_grant_gap_audit').toArray(),replies:this.ctx.storage.sql.exec('SELECT text FROM test_replies').toArray()};
   }
-  async recoveryStats(){return {tasks:this.ctx.storage.sql.exec("SELECT id,record FROM tasks WHERE json_extract(record,'$.kind')='pi.tool'").toArray(),replies:this.ctx.storage.sql.exec('SELECT text FROM test_replies').toArray()};}
   async stats(){this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS test_calls(kind TEXT)");if((this.env as any).TEST_NATIVE_RESPONSES==='true')this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS test_native_replies(text TEXT)");return {nativeReplies:(this.env as any).TEST_NATIVE_RESPONSES==='true'?this.ctx.storage.sql.exec('SELECT text FROM test_native_replies').toArray():undefined,calls:this.ctx.storage.sql.exec('SELECT kind,COUNT(*) AS n FROM test_calls GROUP BY kind').toArray(),inbox:this.ctx.storage.sql.exec('SELECT state,COUNT(*) AS n FROM cuse_inbox GROUP BY state').toArray(),effects:this.ctx.storage.sql.exec('SELECT state,COUNT(*) AS n FROM cuse_effects GROUP BY state').toArray()};}
 }
 export default {async fetch(request:Request,env:TestEnv){
@@ -139,7 +141,6 @@ export default {async fetch(request:Request,env:TestEnv){
     case '/test/auth/receipt':return Response.json(await (env.MODEL_AUTHORITY.get(env.MODEL_AUTHORITY.idFromName('synthetic-owner')) as unknown as DurableObjectStub<TestModelAuthority>).receiptStats());
     case '/test/auth/seed':await (env.MODEL_AUTHORITY.get(env.MODEL_AUTHORITY.idFromName('synthetic-owner')) as unknown as DurableObjectStub<TestModelAuthority>).seed('openai-codex',{type:'oauth',access:'synthetic-expired',refresh:'synthetic-refresh',expires:0},null);return Response.json({seeded:true});
     case '/test/auth/verify':return Response.json(await (env.MODEL_AUTHORITY.get(env.MODEL_AUTHORITY.idFromName('synthetic-owner')) as unknown as DurableObjectStub<TestModelAuthority>).verify());
-    case '/test/skills':return Response.json(await exerciseSkills(s));
     case '/test/managed-js-stats':return Response.json(await stub.managedJsStats());
     case '/test/setup':await stub.prepare(s,f);return Response.json({prepared:true});
     case '/test/arm':await stub.armRenewal({id:s.route.subscriptionId,refreshBefore:new Date(Date.now()+(env.TEST_LEGACY==='true' || (env as any).TEST_LONG_GRANT==='true'?3600000:6000)).toISOString(),cursor:null,truncated:false});return Response.json({armed:true});
@@ -150,7 +151,6 @@ export default {async fetch(request:Request,env:TestEnv){
     case '/test/diagnostic-stats':return Response.json(await stub.diagnosticStats());
     case '/test/subscription-recovery-seed':await stub.seedSubscriptionRecovery();return Response.json({seeded:true});
     case '/test/subscription-recovery-stats':return Response.json(await stub.subscriptionRecoveryStats());
-    case '/test/recovery-stats':return Response.json(await stub.recoveryStats());
     case '/test/stats':try{return Response.json(await stub.stats());}catch{return Response.json({calls:[],inbox:[],effects:[]});}
     default:return ingress.fetch(request,env);
   }

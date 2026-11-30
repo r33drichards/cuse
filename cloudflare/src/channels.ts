@@ -1,12 +1,11 @@
 import type {Binding} from './worker.ts';import type {Snapshot,Fence} from './migration.ts';import {snapshotHash,dryRun} from './migration.ts';
 import {digest,validateRoute,objectKey,type Route} from './protocol.ts';import type {Sql} from './store.ts';import type {Grant} from './subscriptions.ts';
-/** Per-action approved plan. The expected grant ID and new desktop ID are outputs,
- * not guessed API inputs. A plan may never authorize arbitrary channels or nicks. */
-export interface ChannelPlan {key:string;controller:string;fresh:true;bootstrap:Route;binding:Binding;snapshot:Snapshot;createDesktop?:boolean;approvedHash:string;}
+/** Per-action approved plan for a specific IRC channel and identity. */
+export interface ChannelPlan {key:string;controller:string;fresh:true;bootstrap:Route;binding:Binding;snapshot:Snapshot;approvedHash:string;}
 export async function channelPlanHash(plan:ChannelPlan):Promise<string>{const {approvedHash,...rest}=plan;return digest(new TextEncoder().encode(JSON.stringify(rest)));}
-export interface ChannelIO {join(plan:ChannelPlan):Promise<void>;verify(plan:ChannelPlan,after:number):Promise<void>;desktop?(plan:ChannelPlan):Promise<string>;subscribe(plan:ChannelPlan):Promise<Grant>;install(binding:Binding,snapshot:Snapshot,fence:Fence,grant:Grant):Promise<void>;}
+export interface ChannelIO {join(plan:ChannelPlan):Promise<void>;verify(plan:ChannelPlan,after:number):Promise<void>;subscribe(plan:ChannelPlan):Promise<Grant>;install(binding:Binding,snapshot:Snapshot,fence:Fence,grant:Grant):Promise<void>;}
 /** Durable saga: only known completed steps may advance. Ambiguous external steps
- * hold until operator reconciliation; no automatic repeat of JOIN/create/subscribe. */
+ * hold until operator reconciliation; no automatic repeat of JOIN or subscribe. */
 export class ChannelProvisioner {
  readonly sql:Sql;
  constructor(sql:Sql){this.sql=sql;sql.all('CREATE TABLE IF NOT EXISTS cuse_channels(key TEXT PRIMARY KEY,hash TEXT NOT NULL,state TEXT NOT NULL,binding TEXT NOT NULL,snapshot TEXT NOT NULL,grant TEXT,started INTEGER NOT NULL,cancelled INTEGER NOT NULL DEFAULT 0)');}
@@ -29,17 +28,13 @@ export class ChannelProvisioner {
   if(!row){this.sql.all("INSERT INTO cuse_channels VALUES (?,?,'ready',?,?,NULL,?,0)",plan.key,hash,JSON.stringify(plan.binding),JSON.stringify(plan.snapshot),Date.now());row=this.sql.all('SELECT * FROM cuse_channels WHERE key=?',plan.key)[0];}
   if(row.cancelled)throw Error('channel_provision_cancelled');
   if(row.state==='active')return `Joined ${route.channel}; durable session retained.`;
-  if(String(row.state).endsWith('_intent'))throw Error('channel_provision_reconciliation_required');
+  // Legacy desktop steps can advance to subscription without repeating the joined IRC action.
+  if(String(row.state).endsWith('_intent') && row.state!=='desktop_intent')throw Error('channel_provision_reconciliation_required');
   const check=()=>{if(this.sql.all('SELECT cancelled FROM cuse_channels WHERE key=?',plan.key)[0]?.cancelled)throw Error('channel_provision_cancelled');};
   const step=async(name:string,operation:()=>Promise<void>,next:string)=>{check();this.sql.all('UPDATE cuse_channels SET state=? WHERE key=?',name+'_intent',plan.key);await operation();this.sql.all('UPDATE cuse_channels SET state=? WHERE key=?',next,plan.key);check();};
   if(row.state==='ready'){await step('join',()=>io.join(plan),'joined');row=this.sql.all('SELECT * FROM cuse_channels WHERE key=?',plan.key)[0];}
-  if(row.state==='joined'){
-   await io.verify(plan,Number(row.started)); // read-only verification may safely repeat; never treat dispatch as membership.
-   if(plan.createDesktop){if(!io.desktop)throw Error('desktop_provision_binding_required');await step('desktop',async()=>{const id=await io.desktop!(plan);const s={...plan.snapshot,desktopId:id,desktopBinding:{kind:'existing' as const,desktopId:id}};const b={...plan.binding,access:{...plan.binding.access!,desktop:{...plan.binding.access!.desktop!,id}}};this.sql.all('UPDATE cuse_channels SET snapshot=?,binding=? WHERE key=?',JSON.stringify(s),JSON.stringify(b),plan.key);},'desktop_ready');}
-   else this.sql.all("UPDATE cuse_channels SET state='desktop_ready' WHERE key=?",plan.key);
-   row=this.sql.all('SELECT * FROM cuse_channels WHERE key=?',plan.key)[0];
-  }
-  if(row.state==='desktop_ready'){
+  if(row.state==='joined')await io.verify(plan,Number(row.started));
+  if(['joined','desktop_intent','desktop_ready'].includes(String(row.state))){
    await step('subscribe',async()=>{const g=await io.subscribe(plan);if(g.truncated || Date.parse(g.refreshBefore)<=Date.now())throw Error('channel_grant_gap');this.sql.all('UPDATE cuse_channels SET grant=? WHERE key=?',JSON.stringify(g),plan.key);},'subscribed');row=this.sql.all('SELECT * FROM cuse_channels WHERE key=?',plan.key)[0];
   }
   if(row.state==='subscribed'){

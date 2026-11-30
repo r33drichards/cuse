@@ -1,7 +1,7 @@
 # Cuse durable webhook stage
 
 Pi Durable / Cloudflare runtime with authenticated MCP event intake, private
-history import, gated active model/tools, renewal and shared desktop coordination.
+history import, gated active model and WeeChat tools, and subscription renewal.
 It has no direct IRC connection. Default operation is passive; live migration
 remains blocked on inventory, identity and capability parity.
 
@@ -217,7 +217,8 @@ an old workflow therefore cannot deploy its old SHA unless that is current main.
 
 1. Verify the intended Cloudflare account and `cuse-durable-shadow` Worker.
    The checked-in configuration keeps four SQLite Durable Object classes:
-   `AgentSession`, `DesktopCoordinator`, `ModelAuthority`, and `ChannelRegistry`.
+   `AgentSession`, `ModelAuthority`, and `ChannelRegistry`. The historical
+   `DesktopCoordinator` class remains defined for the `v1` migration.
    First deployment applies its `v1` migration if not already present. Review
    existing migrations/bindings before targeting an existing Worker.
 2. Create the GitHub environment **`cloudflare-shadow`**; restrict deployment
@@ -306,7 +307,7 @@ The private operator package may contain exactly one such binding instead of the
 
 ### Single owner, channel sessions, and ChatGPT sign-in
 
-The deployment has one owner (`CUSE_OWNER_NICK` on the trusted IRC network) and one encrypted credential authority (`CUSE_OWNER_PROFILE`). `CUSE_PUBLIC_URL` is its HTTPS origin. Each IRC channel retains its own AgentSession Durable Object, conversation, desktop, goal, schedules, model choice, and recovery records. The separate WeeChat MCP profiles and webhook signing keys identify channel transports; they are not separate user accounts. Non-owner human messages are ignored. Explicitly configured peer agents retain their existing limited peer behavior and cannot run owner commands.
+The deployment has one owner (`CUSE_OWNER_NICK` on the trusted IRC network) and one encrypted credential authority (`CUSE_OWNER_PROFILE`). `CUSE_PUBLIC_URL` is its HTTPS origin. Each IRC channel retains its own AgentSession Durable Object, conversation, goal, schedules, model choice, and recovery records. The separate WeeChat MCP profiles and webhook signing keys identify channel transports; they are not separate user accounts. Non-owner human messages are ignored. Explicitly configured peer agents retain their existing limited peer behavior and cannot run owner commands.
 
 In either channel:
 
@@ -329,7 +330,9 @@ Codex SSE requests use the pinned SDK's usual zstd encoding. Workers' native zst
 
 ### Turn continuation and native recovery behavior
 
-The Worker retains pi-durable and shares the native desktop MCP client, viewer formatting, and ambiguous-dispatch guidance. An uncertain remote action keeps its intent and desktop fence; it cannot be dispatched again. The model can still explain the failure and answer later prompts. Read-only desktop status remains available.
+The Worker uses pi-durable and WeeChat MCP. For a legacy import it keeps the snapshot hash and conversation history, and drops the desktop integration from the active catalog. A recovery guard tied entirely to terminal desktop tasks is cleared on reopen. An uncertain IRC write stays fenced, while channel inspection and subsequent model replies remain available.
+
+Sessions that had `run_js` keep the tool name and get a fresh QuickJS-WASI VM for each call. A new snapshot can register it as a host tool. Scripts take an inline `code` string and return output printed through `console.log`. The sandbox supplies JavaScript built-ins and a bounded console for short synchronous calculations. Each call is limited to 16 KiB of source, 4 MiB of guest heap, 128 interrupt checks, and 4,096 characters of console output.
 
 Ordinary Worker turns allow 64 model requests and 256 tool calls, replacing the cutover snapshot's eight-request allowance. Goal token budgets and delegation restrictions remain enforced. Reaching the model limit produces a retained IRC notice rather than silently holding later messages.
 
@@ -340,10 +343,8 @@ Restart recovery resumes only inbox records explicitly marked `engine: pi-durabl
 
 Codex HTTP diagnostics are retained in the existing `cuse.model-failure` document for the input. The SDK response hook records only status, a validated Cloudflare Ray ID, media type, and timestamp. The original provider callback still runs, and a diagnostic persistence failure only reports a bounded code. Request bodies, authorization headers, cookies, and response bodies are excluded from this metadata. Ordinary requests continue using the same endpoint, encoding, credentials, and zero-retry policy.
 
-### Reviewed browser-read recovery
+### Reviewed IRC read recovery
 
-The configured owner can issue `,recover read <task-id>` after inspecting a held tool. The host verifies the task belongs to this conversation, is terminal, is a `run_js` call matching the strictly bounded legacy URL/body read grammar, and is the only pending recovery intent. It releases only that exact desktop operation and records an idempotent harness receipt. It never repeats the tool or resumes a stopped task. Arbitrary JavaScript, navigation, clicks, writes, lifecycle actions and other uncertain operations are refused. A repeated recovery cannot release a newer desktop lock. This host control works while an older inbox turn is blocked; it does not cancel that turn.
+The configured owner can issue `,recover read <task-id>` for a held read-only IRC operation. The Worker checks that the task belongs to the current conversation, is terminal, corresponds to a registered read-only IRC adapter, and matches the sole pending recovery intent. It clears the guard and records a receipt that makes retries idempotent.
 
-A tool refused by an existing recovery guard now explicitly reports that it was never dispatched. This prevents the agent from mistaking a held browser read for a new failure to start the desktop.
-
-Typed `weechat_buffers` and skill resource reads are safely repeatable and do not create action-recovery fences. An exclusive full-control IRC profile may inspect another channel on its own server after both control and target identities are validated. Writes remain bound to the control buffer. Owner `,recover read <task-id>` also recognizes legacy held `weechat_buffers` reads; it clears only the exact matching guard and never repeats a join or other action.
+Typed channel reads do not create action-recovery guards. An exclusive full-control IRC profile may inspect another channel on its own server after both identities are validated. Writes stay bound to the control buffer.

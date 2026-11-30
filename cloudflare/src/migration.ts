@@ -15,7 +15,8 @@ export interface Snapshot {
   version:1; sourceSessionId:string; route:Route;
   model:{provider:string;modelId:string}; thinkingLevel:ModelThinkingLevel;
   instructions:string; tools:{name:string;description:string;inputSchema:Record<string,unknown>;target:"irc"|"desktop"|"host"}[];
-  desktopBinding:DesktopBinding; desktopId?:string;
+  /** Optional metadata on snapshots exported before the desktop adapter was retired. */
+  desktopBinding?:DesktopBinding; desktopId?:string;
   policy:ExecutionPolicy;
   /** Explicit reviewed capabilities. Saved legacy names never enable permissions. */
   compatibility?:{legacyGoals?:boolean;peers?:import('./legacy/peers.ts').Peer[]};
@@ -28,10 +29,11 @@ export const ImportDoc=defineDocFamily<{hash?:string;conversationId?:Conversatio
 export async function snapshotHash(snapshot:Snapshot):Promise<string>{return digest(new TextEncoder().encode(JSON.stringify(snapshot)));}
 export function validateSnapshot(s:Snapshot):void {
   if(s?.version!==1 || !s.sourceSessionId)throw Error("snapshot_version");validateRoute(s.route);
-  sessionKey(s.route.agent,s.route.channel);validateDesktopBinding(s.desktopBinding);
+  sessionKey(s.route.agent,s.route.channel);
+  if(s.desktopBinding!==undefined)validateDesktopBinding(s.desktopBinding);
   if(!s.model?.provider || !s.model.modelId || !["off","minimal","low","medium","high","xhigh","max"].includes(s.thinkingLevel))throw Error("snapshot_model");
-  if(s.desktopBinding.kind!=="none" && !s.desktopId)throw Error("snapshot_desktop_missing");
-  if(s.desktopBinding.kind==="existing" && s.desktopBinding.desktopId!==s.desktopId)throw Error("snapshot_desktop_conflict");
+  if(s.desktopBinding && s.desktopBinding.kind!=="none" && !s.desktopId)throw Error("snapshot_desktop_missing");
+  if(s.desktopBinding?.kind==="existing" && s.desktopBinding.desktopId!==s.desktopId)throw Error("snapshot_desktop_conflict");
   if(typeof s.instructions!=="string" || !Array.isArray(s.archive) || !Array.isArray(s.context) || !Array.isArray(s.blockers))throw Error("snapshot_history");
   if(!Array.isArray(s.tools) || new Set(s.tools.map(t=>t.name)).size!==s.tools.length || s.tools.some(t=>!t.name || !t.inputSchema || !["irc","desktop","host"].includes(t.target)))throw Error("snapshot_tools");
   for(const key of ["modelRequests","toolCalls","timeoutMs"] as const)if(!Number.isSafeInteger(s.policy?.[key]) || s.policy[key]<1)throw Error("snapshot_execution_policy");

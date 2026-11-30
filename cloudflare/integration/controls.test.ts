@@ -20,7 +20,6 @@ test('workerd command receipts and scheduled alarm survive eviction without dupl
  try{
   assert.equal((await app.fetch('/test/auth/seed')).status,200);
   assert.deepEqual(await (await app.fetch('/test/auth/verify')).json(),{same:true,hasAuth:true,refreshes:1,encrypted:true});
-  assert.deepEqual(await (await app.fetch('/test/skills')).json(),{beforeLoad:true,integrity:true,root:true,support:true,calls:4});
   assert.equal((await app.fetch('/test/setup')).status,200);assert.equal((await app.fetch('/test/arm')).status,200);
   assert.equal((await post(10,',schedule once 5s :: scheduled synthetic task')).status,202);
   const created=await waitFor(s=>count(s,'send')===1);assert.equal(count(created,'model'),0);
