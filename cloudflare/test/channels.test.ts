@@ -1,7 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {ChannelProvisioner,channelPlanHash,type ChannelPlan,type ChannelIO} from '../src/channels.ts';import {database,route,secret} from './helpers.ts';import {objectKey} from '../src/protocol.ts';import type {Snapshot} from '../src/migration.ts';
 async function fixture(){const {db,sql}=database();const r={...route,channel:'#new',buffer:'irc.docker.#new',subscriptionId:'pending'};
- const snapshot:Snapshot={version:1,sourceSessionId:'fresh',route:r,model:{provider:'synthetic',modelId:'chosen'},thinkingLevel:'off',instructions:'synthetic',tools:[],desktopBinding:{kind:'none'},policy:{modelRequests:3,toolCalls:2,timeoutMs:3000,peerTurns:0,peerNicks:[],mentionRequired:false},archive:[],context:[],retainedState:{},blockers:[]};
+ const snapshot:Snapshot={version:1,sourceSessionId:'fresh',route:r,model:{provider:'synthetic',modelId:'chosen'},thinkingLevel:'off',instructions:'synthetic',tools:[],policy:{modelRequests:3,toolCalls:2,timeoutMs:3000,peerTurns:0,peerNicks:[],mentionRequired:false},archive:[],context:[],retainedState:{},blockers:[]};
  const binding={route:r,secret,access:{mcp:{endpoint:'https://example.invalid/mcp',bearer:'synthetic'},fullControl:true,exclusiveProfile:true},subscription:{arguments:{channel_id:r.buffer,trigger:'message' as const},callback:'https://example.invalid/events/new',ttlMs:3600000}};
  const plan:ChannelPlan={key:'new',fresh:true,controller:objectKey(route),bootstrap:route,binding,snapshot,approvedHash:''};plan.approvedHash=await channelPlanHash(plan);
  const source={home:{route,secret:'different',access:binding.access}};const calls:string[]=[];const grant={id:'actual-grant',refreshBefore:new Date(Date.now()+3600000).toISOString(),cursor:null,truncated:false};
@@ -23,9 +23,20 @@ test('unknown approval and uncertain external steps fail closed; only durable in
  }finally{g.db.close();}
 });
 
-test('stop during a dispatched join prevents subsequent desktop/subscription work',async()=>{
+test('stop during a dispatched join prevents subsequent subscription work',async()=>{
  const f=await fixture();try{const p=new ChannelProvisioner(f.sql);let release!:()=>void,entered!:()=>void;const started=new Promise<void>(r=>entered=r);f.io.join=async()=>{f.calls.push('join');entered();await new Promise<void>(r=>release=r);};
  const running=p.provision(f.plan,f.plan.controller,f.source,f.io);await started;p.cancel(f.plan.key);release();await assert.rejects(running,/cancelled/);assert.deepEqual(f.calls,['join']);assert.equal(p.resolve(f.plan.key)?.active,false);
  await assert.rejects(new ChannelProvisioner(f.sql).provision(f.plan,f.plan.controller,f.source,f.io),/cancelled/);
+ }finally{f.db.close();}
+});
+
+test('a legacy channel plan resumes subscription after an interrupted desktop step',async()=>{
+ const f=await fixture();try{
+  const provisioner=new ChannelProvisioner(f.sql);
+  const plan={...f.plan,createDesktop:true};plan.approvedHash=await channelPlanHash(plan);
+  f.sql.all("INSERT INTO cuse_channels VALUES (?,?,'desktop_intent',?,?,NULL,?,0)",plan.key,plan.approvedHash,JSON.stringify(plan.binding),JSON.stringify(plan.snapshot),Date.now());
+  await provisioner.provision(plan,plan.controller,f.source,f.io);
+  assert.deepEqual(f.calls,['subscribe','install']);
+  assert.equal(provisioner.resolve(plan.key)?.active,true);
  }finally{f.db.close();}
 });

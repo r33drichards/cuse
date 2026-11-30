@@ -22,13 +22,13 @@ test('managed catalog is a fixed explicit grant without mutation or conflicting 
   assert.throws(()=>managedRuntimeTools([...s.tools,{name:prefix+action,target:'host',description:'conflict',inputSchema:{}}],true),/conflict/);
   assert.equal(isReadOnlyRemoteTool('irc',prefix+action),['status','read'].includes(action));assert.equal(isReadOnlyRemoteTool('desktop',prefix+action),false);
  }
- assert.throws(()=>gateway(s,access,undefined,undefined,false,true),/requires_restricted/);
+ assert.throws(()=>gateway(s,access,false,true),/requires_restricted/);
 });
 test('managed arguments enforce exact contract, names, digest CAS and bounded UTF-8',async()=>{
  for(const [action,args] of Object.entries(cases))validateManagedJsArgs(prefix+action,args);
  const invalid:[string,Record<string,unknown>][]=[['status',{policy:{}}],['read',{name:'../secrets'}],['read',{name:'probe\n'}],['read',{name:'-probe'}],['read',{name:'é'}],['read',{name:'x'.repeat(49)}],['read',{name:'probe',buffer:route.buffer}],['write',{...cases.write,source:'\ud800'}],['write',{...cases.write,source:'\udc00'}],['write',{...cases.write,source:'\0'}],['write',{...cases.write,source:'é'.repeat(32769)}],['write',{...cases.write,expected_digest:digest+'\n'}],['activate',{name:'probe',digest:digest.toUpperCase()}],['validate',{name:'probe',digest:digest+'\n'}],['activate',{name:'probe'}]];
  const original=globalThis.fetch;let requests=0;globalThis.fetch=async()=>{requests++;throw Error('no transport');};
- try{const g=gateway(s,access,undefined,undefined,true,true);for(const [action,args] of invalid)await assert.rejects(g.call('irc',prefix+action,args),/managed_js_/);assert.equal(requests,0);}
+ try{const g=gateway(s,access,true,true);for(const [action,args] of invalid)await assert.rejects(g.call('irc',prefix+action,args),/managed_js_/);assert.equal(requests,0);}
  finally{globalThis.fetch=original;}
  validateManagedJsArgs(prefix+'write',{...cases.write,source:'😀'.repeat(16384)});
 });
@@ -45,7 +45,7 @@ test('all five managed adapters guard identity, dispatch exactly once, and never
   return Response.json({jsonrpc:'2.0',id:body.id,result});
  };
  try{
-  const before=JSON.stringify(s);const g=gateway(s,access,undefined,undefined,true,true);
+  const before=JSON.stringify(s);const g=gateway(s,access,true,true);
   for(const [action,args] of Object.entries(cases)){
    const start=calls.length;assert.deepEqual(await g.call('irc',prefix+action,args),{content:[{type:'text',text:'{"ok":true}'}]});
    assert.deepEqual(calls.slice(start).map(c=>c.name),['weechat_buffers',prefix+action]);assert.deepEqual(calls.at(-1)?.arguments,args);
@@ -53,7 +53,7 @@ test('all five managed adapters guard identity, dispatch exactly once, and never
   wrong=true;let start=calls.length;await assert.rejects(g.call('irc',prefix+'activate',cases.activate),/mcp_operation_failed/);assert.equal(calls.length,start+1);
   wrong=false;remoteError=true;start=calls.length;await assert.rejects(g.call('irc',prefix+'write',cases.write),e=>e instanceof Error && e.message==='mcp_operation_failed');assert.equal(calls.length,start+2);
   remoteError=false;oversize=true;await assert.rejects(g.call('irc',prefix+'status',{}),/mcp_operation_failed/);
-  const disabled=gateway(s,access,undefined,undefined,true,false);start=calls.length;await assert.rejects(disabled.call('irc',prefix+'status',{}),/tool_not_configured/);assert.equal(calls.length,start);
+  const disabled=gateway(s,access,true,false);start=calls.length;await assert.rejects(disabled.call('irc',prefix+'status',{}),/tool_not_configured/);assert.equal(calls.length,start);
   const historical={...s,tools:[{name:prefix+'status',target:'irc' as const,description:'historical',inputSchema:{type:'object'}}]};
   await assert.rejects(gateway(historical,access).call('irc',prefix+'status',{}),/tool_not_configured/);assert.equal(calls.length,start);
   assert.equal(JSON.stringify(s),before);assert.equal(access.fullControl,true);

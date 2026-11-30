@@ -1,7 +1,8 @@
-import {managedRuntimeTools,isManagedJsTool} from './managed-js.ts';
-import {restrictedRuntimeTools} from './restricted-irc.ts';
+import {isManagedJsTool} from './managed-js.ts';
+import {isRetiredDesktopTool,runtimeToolSpecs} from './gateway.ts';
+import {isRunJsTool,runJsTool} from './run-js-tool.ts';
 import {partialSaveIntervalMs} from './progress.ts';
-import {readOnlyBrowserProbe,isReadOnlyRemoteTool} from './read-recovery.ts';
+import {isReadOnlyRemoteTool} from './read-recovery.ts';
 import {sessionRuntimeGuidance} from "../../src/session-guidance.ts";
 import {ModelFailure,responseMetadata} from './provider-response.ts';
 import {ExecutionSlice,ExecutionYield} from './execution-slice.ts';
@@ -15,24 +16,52 @@ import {hostCall} from "./host-tools.ts";
 import type {Automations} from "./automations.ts";
 import {BACKGROUND_CONTEXT as context} from "@earendil-works/chord/context";
 import type {Models} from "@earendil-works/pi-ai/models";
-import {Harness,createRegistry,defineExtension,defineTool,defineDocFamily,AssistantEntry,section,hook,GenerationTask,ToolTask,type Storage,type ToolRegistration,type ConversationId} from "@earendil-works/pi-durable";
+import {Harness,createRegistry,defineExtension,defineTool,defineDocFamily,AssistantEntry,section,hook,GenerationTask,ToolTask,type Storage,type ToolRegistration,type ConversationId,type TaskId,type ToolTaskInput,type Tx} from "@earendil-works/pi-durable";
 import {createAssistantMessageEventStream} from "@earendil-works/pi-ai/utils/event-stream";
 import type {TSchema} from "@earendil-works/pi-ai";
 import {importSnapshot,snapshotHash,type Snapshot,type Fence} from "./migration.ts";
 import {objectKey,type MessageEvent} from "./protocol.ts";
 import {modelContent} from "../../src/mcp-content.ts";
-import type {DesktopToolLock} from "./desktop-coordinator.ts";
 const Intent=defineDocFamily<{started:boolean;completed:boolean},null>({family:true,kind:"cuse.remote-intent",version:1,scope:"session",initial:()=>({started:false,completed:false})});
 const Halt=defineDocFamily<{halted:boolean;pending:string[]},null>({family:true,kind:"cuse.halt",version:1,scope:"session",initial:()=>({halted:false,pending:[]})});
 function failureCategory(message:string):string{return /Unable to load site|<html/i.test(message)?'upstream_rejected':/429|rate.?limit/i.test(message)?'rate_limited':/401|403|unauthorized|invalid.*token/i.test(message)?'authentication':/timeout|timed out/i.test(message)?'timeout':'unavailable';}
-const blockedToolNotice='This tool was not dispatched. An earlier remote operation still requires recovery; this is not a failure of the requested tool. Read-only channel inspection, skill resources, and desktop status remain available.';
+const blockedToolNotice='Skipped this tool because an earlier remote operation still requires recovery. Read-only channel inspection remains available.';
 export const ManagedJsGrant=defineDocFamily<{version:1;tools:string[];firstEnabledAt:number|null},null>({family:true,kind:'cuse.managed-js-grant',version:1,scope:'session',initial:()=>({version:1,tools:[],firstEnabledAt:null})});
 export const RestrictedPeerDenial=defineDocFamily<{outcome:'denied_without_dispatch'|null},null>({family:true,kind:'cuse.restricted-peer-denial',version:1,scope:'session',initial:()=>({outcome:null})});
 const ReadRecovery=defineDocFamily<{done:boolean},null>({family:true,kind:'cuse.read-recovery',version:1,scope:'session',initial:()=>({done:false})});
 const Budget=defineDocFamily<{models:number;tools:number;peerTurns:number;operation:string;origin:string;events:Record<string,boolean>},null>({family:true,kind:"cuse.budget",version:1,scope:"session",initial:()=>({models:0,tools:0,peerTurns:0,operation:"",origin:"human",events:{}})});
 const fold=(s:string)=>s.toLowerCase().replace(/[\[\]\\^]/g,c=>({"[":"{","]":"}","\\":"|","^":"~"})[c]!);
-export interface ToolGateway {call(target:"irc"|"desktop",name:string,args:Record<string,unknown>,signal?:AbortSignal):Promise<{content:unknown[];isError?:boolean;structuredContent?:unknown}>;}
-export interface ActiveOptions {managedJs?:boolean;restrictedIrc?:boolean;partialSaveIntervalMs?:number;allowUnauthenticatedCommands?:boolean;slice?:{capacity:number;durationMs:number};turnLimits?:{models:number;tools:number};snapshot:Snapshot;fence:Fence;models:Models;gateway:ToolGateway;desktop?:DesktopToolLock;modelFetch?:typeof fetch;modelFetchFor?:(api:string)=>typeof fetch;wake:(at:number)=>Promise<void>;report:(code:string)=>void;automations?:Automations;peers?:PeerMailbox;control?:(command:IrcCommand,requestId:string)=>Promise<string[]>;}
+async function terminalToolName(tx:Tx,conversationId:ConversationId,taskId:number):Promise<string|undefined>{
+  const task=await tx.task(taskId as TaskId);
+  if(!task || task.conversationId!==conversationId || task.kind!=='pi.tool' || task.state.status!=='terminal')
+    throw Error('read_recovery_task_not_terminal');
+  const input=task.input as Partial<Extract<ToolTaskInput,{kind:'model'}>>|null;
+  if(!input || (input.kind!==undefined && input.kind!=='model') || !input.assistant || !input.callId)return;
+  const entry=await tx.entry(AssistantEntry,input.assistant);
+  const content=entry?.model?.[0]?.content;
+  const call=Array.isArray(content)?content.find(p=>p.type==='toolCall' && p.id===input.callId):undefined;
+  return call?.type==='toolCall'?call.name:undefined;
+}
+
+/** Release only intents whose durable task belongs to a retired adapter. */
+async function retireDesktopIntents(tx:Tx,snapshot:Snapshot,conversationId:ConversationId,key:string):Promise<void>{
+  const retired=new Set(snapshot.tools.filter(isRetiredDesktopTool).map(tool=>tool.name));
+  if(!retired.size)return;
+  const guard=await tx.doc(Halt,key,null);
+  if(!guard.pending.length)return;
+  for(const operation of guard.pending){
+    if(!operation.startsWith(key+':'))return;
+    const taskId=Number(operation.slice(key.length+1));
+    if(!Number.isSafeInteger(taskId) || taskId<1 || operation!==`${key}:${taskId}`)return;
+    const name=await terminalToolName(tx,conversationId,taskId).catch(()=>undefined);
+    if(!name || !retired.has(name))return;
+  }
+  guard.pending=[];
+  guard.halted=false;
+}
+
+export interface ToolGateway {call(target:"irc",name:string,args:Record<string,unknown>,signal?:AbortSignal):Promise<{content:unknown[];isError?:boolean;structuredContent?:unknown}>;}
+export interface ActiveOptions {managedJs?:boolean;restrictedIrc?:boolean;partialSaveIntervalMs?:number;allowUnauthenticatedCommands?:boolean;slice?:{capacity:number;durationMs:number};turnLimits?:{models:number;tools:number};snapshot:Snapshot;fence:Fence;models:Models;gateway:ToolGateway;runJs?:(code:string,signal?:AbortSignal)=>Promise<string>;modelFetch?:typeof fetch;modelFetchFor?:(api:string)=>typeof fetch;wake:(at:number)=>Promise<void>;report:(code:string)=>void;automations?:Automations;peers?:PeerMailbox;control?:(command:IrcCommand,requestId:string)=>Promise<string[]>;}
 export class ActiveSession {
   readonly harness:Harness;readonly conversationId:ConversationId;readonly options:ActiveOptions;
   private running=false;
@@ -44,14 +73,13 @@ export class ActiveSession {
   static async open(storage:Storage,options:ActiveOptions):Promise<ActiveSession>{
     const interval=partialSaveIntervalMs(options.partialSaveIntervalMs);
     const {snapshot:s,models}=options;
-    if(options.managedJs && !options.restrictedIrc)throw Error('managed_js_requires_restricted_irc');
-    const runtimeTools=options.managedJs?managedRuntimeTools(s.tools,true):options.restrictedIrc?restrictedRuntimeTools(s.tools):s.tools;
+    const selected=s.tools.flatMap(tool=>isRunJsTool(tool)?(options.runJs?[runJsTool]:[]):[tool]);
+    const runtimeTools=runtimeToolSpecs(selected,options.restrictedIrc,options.managedJs);
     // Validate the reviewed model before import. Owner host commands can repair
     // missing credentials; actual model requests still require provider auth.
     let model=models.getModel(s.model.provider,s.model.modelId);
     if(!model){const refreshed=await models.refresh({providers:[s.model.provider],allowNetwork:true,signal:AbortSignal.timeout(s.policy.timeoutMs)});if(refreshed.errors.size)throw Error('model_catalog_unavailable');model=models.getModel(s.model.provider,s.model.modelId);}
     if(!model || (!options.allowUnauthenticatedCommands && !await models.getAuth(model)))throw Error("model_auth_unavailable");
-    if(runtimeTools.some(t=>t.target==="desktop") && (!options.desktop || !s.desktopId))throw Error("desktop_mapping_required");
     const legacyGoals=runtimeTools.some(t=>['goal_status','goal_update'].includes(t.name));
     if(legacyGoals){if(!s.compatibility?.legacyGoals || !options.automations)throw Error('legacy_goal_permission_required');options.automations.enableLegacyGoals();}
     if(runtimeTools.some(t=>['irc_send','agent_list','agent_ask'].includes(t.name)) && (!s.compatibility?.peers || !options.peers))throw Error('legacy_peer_permission_required');
@@ -64,22 +92,25 @@ export class ActiveSession {
         if(options.restrictedIrc && ['irc_send','agent_ask'].includes(t.name))throw Error('restricted_irc_peer_action');
         const operation=`${key}:${api.taskId}`;
         if(t.target==="host"){
-          if(!options.automations)throw Error("host_binding_required");
+          const automations=options.automations;
+          const runLocalJs=t.name===runJsTool.name && options.runJs;
+          if(!runLocalJs && !automations)throw Error("host_binding_required");
           const authority=await api.commit(async tx=>{const b=await tx.doc(Budget,key,null);const i=await tx.doc(Intent,operation,null);if(!i.started){if(b.tools>=(options.turnLimits?.tools??s.policy.toolCalls))throw Error("tool_budget_exhausted");b.tools++;i.started=true;}return {operation:b.operation,origin:b.origin};},ctx);
-          const halted=await api.commit(async tx=>{const g=await tx.doc(Halt,key,null);return g.halted || g.pending.length>0;},ctx);if(halted && !(t.name==='desktop_control' && (args as Record<string,unknown>).action==='status'))return {output:[{type:'text' as const,text:blockedToolNotice}],details:{}};
-          options.automations.legacy?.spendTool(options.automations.channel,authority.operation,operation);
-          if(options.automations.legacy?.isRun(authority.operation) && ['irc_send','agent_ask','schedule_prompt'].includes(t.name))throw Error('goal_delegation_denied');
+          if(runLocalJs){
+            automations?.legacy?.spendTool(automations.channel,authority.operation,operation);
+            const output=await runLocalJs((args as {code:string}).code,ctx.abortSignal);
+            return {output:[{type:"text" as const,text:output}],details:{}};
+          }
+          if(!automations)throw Error("host_binding_required");
+          const halted=await api.commit(async tx=>{const g=await tx.doc(Halt,key,null);return g.halted || g.pending.length>0;},ctx);if(halted)return {output:[{type:'text' as const,text:blockedToolNotice}],details:{}};
+          automations.legacy?.spendTool(automations.channel,authority.operation,operation);
+          if(automations.legacy?.isRun(authority.operation) && ['irc_send','agent_ask','schedule_prompt'].includes(t.name))throw Error('goal_delegation_denied');
           let value:unknown;
           try {
           if(t.name==='agent_list')value=await options.peers!.list();
           else if(t.name==='agent_ask')value=await options.peers!.ask(operation,args as Record<string,unknown>,authority.origin,peerInput,ctx.abortSignal);
           else if(t.name==='irc_send')value=await options.peers!.send(operation,args as Record<string,unknown>,authority.origin,ctx.abortSignal);
-          else
-          if(t.name==="desktop_control"){
-            const action=(args as Record<string,unknown>).action;
-            if(!["status","start","stop","sleep"].includes(String(action)) || !options.control)throw Error("desktop_control_invalid");
-            value=await options.control({kind:"desktop",action:action as "status"|"start"|"stop"|"sleep"},operation);
-          }else value=hostCall(options.automations,t.name,args as Record<string,unknown>,operation,authority.operation,authority.origin);
+          else value=hostCall(automations,t.name,args as Record<string,unknown>,operation,authority.operation,authority.origin);
           }catch(error){if(error instanceof Error && error.message==='peer_send_uncertain'){await harness.commit(async tx=>{(await tx.doc(Halt,key,null)).halted=true;},context);options.report('peer_send_uncertain');}throw error;}
           await options.wake(Date.now()+1000);return {output:[{type:"text" as const,text:JSON.stringify(value)}],details:{}};
         }
@@ -113,41 +144,19 @@ export class ActiveSession {
         if(!admitted)return {output:[{type:"text" as const,text:blockedToolNotice}],details:{}};
         const authority=await api.commit(async tx=>(await tx.doc(Budget,key,null)).operation,ctx);
         options.automations?.legacy?.spendTool(options.automations.channel,authority,operation);
-        let ticket;
         try{
-          if(t.target==="desktop"){
-            const result=await options.desktop!.tryAcquire(operation);
-            if(result.status==='busy'){
-              // No remote tool ran and the coordinator explicitly refused ownership.
-              // Preserve the spent tool budget, but do not poison a healthy session.
-              await api.commit(async tx=>{(await tx.doc(Intent,operation,null)).completed=true;const guard=await tx.doc(Halt,key,null);guard.pending=guard.pending.filter(id=>id!==operation);},ctx);
-              return {output:[{type:"text" as const,text:"Desktop is busy with another operation. No tool action was performed; try again later."}],details:{}};
-            }
-            ticket=result.ticket;
-          }
-          if(ticket)await options.desktop!.verify(ticket);
           const result=await options.gateway.call(t.target,t.name,args as Record<string,unknown>,ctx.abortSignal);
-          // An MCP error response can follow a partial side effect. Hold the lock.
-          if(result.isError && !(t.target==='desktop' && ['skills_list','skills_read'].includes(t.name)))throw Error("tool_outcome_uncertain");
+          // An MCP error response can follow a partial side effect.
+          if(result.isError)throw Error("tool_outcome_uncertain");
           await api.commit(async tx=>{(await tx.doc(Intent,operation,null)).completed=true;(await tx.doc(Halt,key,null)).pending=[];},ctx);
-          if(ticket)await options.desktop!.settle(ticket,true);
           return {output:modelContent(result),details:{}};
         }catch{
-          // These adapters only discover/read skill resources. A failed read
-          // cannot leave a user action running on the desktop.
-          if(t.target==='desktop' && ['skills_list','skills_read'].includes(t.name)){
-            await harness.commit(async tx=>{(await tx.doc(Intent,operation,null)).completed=true;const guard=await tx.doc(Halt,key,null);guard.pending=guard.pending.filter(id=>id!==operation);},context);
-            if(ticket)await options.desktop!.settle(ticket,true);
-            options.report('skill_read_unavailable');
-            return {output:[{type:'text' as const,text:'Skill resources are unavailable. No code or desktop action was executed. Use desktop_control to check or start the desktop before trying again.'}],details:{}};
-          }
-          if(ticket)await options.desktop!.settle(ticket,false).catch(()=>{});
           await harness.commit(async tx=>{(await tx.doc(Halt,key,null)).halted=true;},context);
           options.report("remote_outcome_uncertain");return {output:[{type:"text" as const,text:ambiguousToolOutcome}],details:{}};
         }
       }}));
     const slice=options.slice?new ExecutionSlice(options.slice.capacity,options.slice.durationMs):undefined;
-    const extension=defineExtension({name:"cuse",tools,sections:[section("cuse-runtime",()=>{const g=sessionRuntimeGuidance(s.route.agent,s.route.channel,!!s.desktopId);return [g.identity,...g.runtime].join("\n\n");})],hooks:options.slice?[
+    const extension=defineExtension({name:"cuse",tools,sections:[section("cuse-runtime",()=>{const g=sessionRuntimeGuidance(s.route.agent,s.route.channel,false);return [g.identity,...g.runtime].join("\n\n");})],hooks:options.slice?[
       hook(GenerationTask,{beforeRequest:async(_request,_api,ctx)=>{await slice?.admit(2,ctx.abortSignal);return undefined;}}),
       hook(ToolTask,{beforeTool:async(_call,_api,ctx)=>{await slice?.admit(6,ctx.abortSignal);return undefined;}}),
     ]:[]});registry.install(extension);
@@ -199,6 +208,7 @@ export class ActiveSession {
       // the separately authorized managed-JS overlay has its own durable receipt.
       if(options.managedJs)await harness.commit(async tx=>{const receipt=await tx.doc(ManagedJsGrant,key,null);const names=runtimeTools.filter(t=>isManagedJsTool(t.name)).map(t=>t.name);if(receipt.firstEnabledAt===null){receipt.tools=names;receipt.firstEnabledAt=Date.now();}else if(JSON.stringify(receipt.tools)!==JSON.stringify(names))throw Error('managed_js_grant_conflict');},context);
       await conversation.configure({tools,extensions:[extension]},context);
+      await harness.commit(tx=>retireDesktopIntents(tx,s,id,key),context);
       await harness.commit(async tx=>{const marker=await tx.doc(Intent,`budget-import:${await snapshotHash(s)}`,null);if(!marker.completed){const b=await tx.doc(Budget,key,null);b.peerTurns=s.policy.peerTurns;marker.completed=true;}},context);
       await harness.commit(async tx=>{await tx.doc(Mention,key,s.policy.mentionRequired);},context);
       const session=new ActiveSession(harness,id,options,tools);session.slice=slice;session.setPeerInput=value=>{peerInput=value;};return session;
@@ -274,35 +284,20 @@ export class ActiveSession {
     }finally{signal?.removeEventListener("abort",cancel);this.running=false;this.setPeerInput(undefined);}
   }
   async recoverRead(taskId:number):Promise<string>{
-    const operation=objectKey(this.options.snapshot.route)+':'+taskId;
-    const completed=await this.harness.commit(async tx=>{
-      if((await tx.doc(ReadRecovery,operation,null)).done)return {done:true,desktop:false};
-      const task=await tx.task(taskId as never);
-      if(!task || task.conversationId!==this.conversationId || task.kind!=='pi.tool' || task.state.status!=='terminal')throw Error('read_recovery_task_not_terminal');
-      const input=task.input as {assistant?:number;callId?:string};
-      const entry=input.assistant?await tx.entry(AssistantEntry,input.assistant as never):undefined;
-      const content=entry?.model?.[0]?.content;
-      const call=Array.isArray(content)?content.find(p=>p.type==='toolCall' && p.id===input.callId):undefined;
-      if(!call || call.type!=='toolCall')throw Error('read_recovery_probe_not_recognized');
-      const tool=this.options.snapshot.tools.find(t=>t.name===call.name);
-      const typedRead=tool && isReadOnlyRemoteTool(tool.target,tool.name);
-      if(!typedRead && !(call.name==='run_js' && readOnlyBrowserProbe((call.arguments as Record<string,unknown>).code)))throw Error('read_recovery_probe_not_recognized');
-      const g=await tx.doc(Halt,objectKey(this.options.snapshot.route),null);
+    const key=objectKey(this.options.snapshot.route),operation=`${key}:${taskId}`;
+    const recovered=await this.harness.commit(async tx=>{
+      const receipt=await tx.doc(ReadRecovery,operation,null);
+      if(receipt.done)return false;
+      const tool=await terminalToolName(tx,this.conversationId,taskId);
+      const spec=this.options.snapshot.tools.find(t=>t.name===tool);
+      if(!spec || !isReadOnlyRemoteTool(spec.target,spec.name))throw Error('read_recovery_probe_not_recognized');
+      const g=await tx.doc(Halt,key,null);
       if(g.pending.length!==1 || g.pending[0]!==operation)throw Error('read_recovery_guard_mismatch');
-      return {done:false,desktop:tool?.target!=='irc'};
-    },context);
-    if(completed.done)return 'Read recovery already recorded; nothing replayed.';
-    if(completed.desktop){
-      if(!this.options.desktop?.reconcileRead)throw Error('read_recovery_desktop_required');
-      await this.options.desktop.reconcileRead(operation);
-    }
-    await this.harness.commit(async tx=>{
-      const g=await tx.doc(Halt,objectKey(this.options.snapshot.route),null);
-      if(g.pending.length!==1 || g.pending[0]!==operation)throw Error('read_recovery_guard_changed');
       (await tx.doc(Intent,operation,null)).completed=true;
-      g.pending=[];g.halted=false;(await tx.doc(ReadRecovery,operation,null)).done=true;
+      g.pending=[];g.halted=false;receipt.done=true;
+      return true;
     },context);
-    return 'Reviewed read-only operation recovered; no action replayed. Tools are available.';
+    return recovered?'Reviewed read-only operation recovered; no action replayed. Tools are available.':'Read recovery already recorded; nothing replayed.';
   }
   async stop():Promise<void>{await (await this.harness.conversation(this.conversationId,context))!.abort(context,{background:true});}
   async close():Promise<void>{this.closed=true;await this.harness.close(context);}

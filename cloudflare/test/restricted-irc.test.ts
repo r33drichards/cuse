@@ -29,7 +29,7 @@ test('runtime catalog is a non-mutating subset; unrelated capabilities remain un
 test('restricted gateway rejects removed tools and every cross-buffer adapter before transport',async()=>{
  const s={route,tools,desktopId:'desk',policy:{timeoutMs:3000}} as Snapshot;
  const access={mcp:{endpoint:'https://example.invalid',bearer:'synthetic'},fullControl:true,exclusiveProfile:true};
- const g=gateway(s,access,undefined,async()=>{throw Error('transport must not run');},true);
+ const g=gateway(s,access,true);
  for(const name of ['weechat_cmd_irc_msg_751f5e60161a','irc_send','agent_ask'])await assert.rejects(g.call('irc',name,{buffer:route.buffer,arguments:'hello'}),/tool_not_configured/);
  for(const name of ['weechat_buffers','weechat_msg'])for(const buffer of ['irc.docker.#other',null,42])await assert.rejects(g.call('irc',name,{buffer,arguments:'hello'}),/cross_identity_buffer/);
  assert.equal(access.fullControl,true);assert.equal(access.exclusiveProfile,true);
@@ -53,7 +53,7 @@ test('restricted gateway forces fixed-buffer legacy send despite original full-c
  };
  try{
   const s={route,tools,policy:{timeoutMs:3000}} as Snapshot;
-  const g=gateway(s,{mcp:{endpoint:'https://example.invalid',bearer:'synthetic'},fullControl:true,exclusiveProfile:true},undefined,undefined,true);
+  const g=gateway(s,{mcp:{endpoint:'https://example.invalid',bearer:'synthetic'},fullControl:true,exclusiveProfile:true},true);
   await g.call('irc','weechat_msg',{arguments:'/msg #elsewhere not a command',target:'#elsewhere'});
   assert.deepEqual(calls.map(c=>c.name),['weechat_buffers','weechat_msg']);
   assert.deepEqual(calls[1].arguments,{buffer:route.buffer,arguments:'/msg #elsewhere not a command'});
